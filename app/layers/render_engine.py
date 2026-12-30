@@ -38,7 +38,7 @@ from app.utils.video_frame_extractor import extract_last_frame
 
 logger = logging.getLogger("video_pipeline.render_engine")
 
-ProgressCallback = Callable[[int, Optional[str]], Awaitable[None]]
+ProgressCallback = Callable[[int, Optional[str], Optional[str]], Awaitable[None]]
 
 
 class RenderConfigurationError(RuntimeError):
@@ -119,10 +119,10 @@ class BaseRenderConnector(ABC):
         """Simulate non-blocking provider progress transitions for local testing."""
         delay = self.settings.mock_render_delay_seconds
         provider_id = f"mock-{self.engine_name}-{job_id[:8]}"
-        await on_progress(25, provider_id)
+        await on_progress(20, provider_id, f"Sending request to {self.engine_name} (mock)")
         if delay > 0:
             await asyncio.sleep(delay)
-        await on_progress(75, provider_id)
+        await on_progress(40, provider_id, f"Waiting for {self.engine_name} operation (mock)")
         if delay > 0:
             await asyncio.sleep(delay)
         return RenderResult(
@@ -215,14 +215,30 @@ class VeoConnector(BaseRenderConnector):
             else None,
         )
 
+        timeout_s = float(self.settings.render_timeout_seconds)
+        deadline = time.monotonic() + timeout_s
         client = self._get_client()
-        await on_progress(20, None)
+
+        logger.info(
+            "Veo render start job_id=%s sdk=client.aio.interactions.create model=%s api_version=v1 response_format=%s has_image=%s timeout_s=%.0f",
+            job_id,
+            self.settings.veo_model,
+            response_format,
+            image_part is not None,
+            timeout_s,
+        )
+        await on_progress(20, None, "Sending request to Veo")
+
         try:
-            interaction = await client.aio.interactions.create(
-                model=self.settings.veo_model,
-                input=content_parts,
-                response_format=response_format,
-                timeout=self.settings.render_timeout_seconds,
+            interaction = await asyncio.wait_for(
+                client.aio.interactions.create(
+                    model=self.settings.veo_model,
+                    input=content_parts,
+                    response_format=response_format,
+                    timeout=timeout_s,
+                    automatic_continuation=False,
+                ),
+                timeout=timeout_s,
             )
         except (interactions_errors.APIError, genai_errors.APIError) as exc:
             status_code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
@@ -230,35 +246,51 @@ class VeoConnector(BaseRenderConnector):
             label = f"HTTP {status_code}" if status_code is not None else "API error"
             raise RenderProviderError(f"Veo generation failed ({label}): {msg}") from exc
         except (httpx.TimeoutException, TimeoutError) as exc:
-            raise RenderProviderError("Veo generation request timed out.") from exc
+            raise RenderProviderError(
+                f"Veo generation request timed out after {int(timeout_s)}s."
+            ) from exc
         except httpx.HTTPError as exc:
             _code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
             raise RenderProviderError(f"Veo transport error: {msg}") from exc
 
         provider_id = getattr(interaction, "id", None) or f"veo-{job_id}"
-        await on_progress(50, provider_id)
+        await on_progress(40, provider_id, "Waiting for Veo operation")
 
         # If provider returned async in-progress state, poll until completion/failure
-        deadline = time.monotonic() + self.settings.render_timeout_seconds
+        poll_attempt = 0
         while getattr(interaction, "status", "completed") in ("queued", "in_progress", "processing"):
-            if time.monotonic() >= deadline:
-                raise RenderProviderError("Veo render polling timed out.")
-            await asyncio.sleep(self.settings.render_poll_interval_seconds)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RenderProviderError(
+                    f"Veo render polling timed out after {int(timeout_s)}s."
+                )
+            await asyncio.sleep(min(self.settings.render_poll_interval_seconds, remaining))
+            remaining = max(1.0, deadline - time.monotonic())
             try:
-                interaction = await client.aio.interactions.get(provider_id)
+                interaction = await asyncio.wait_for(
+                    client.aio.interactions.get(provider_id),
+                    timeout=remaining,
+                )
             except (interactions_errors.APIError, genai_errors.APIError) as exc:
                 status_code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
                 label = f"HTTP {status_code}" if status_code is not None else "API error"
                 raise RenderProviderError(f"Veo polling failed ({label}): {msg}") from exc
             except (httpx.TimeoutException, TimeoutError) as exc:
-                raise RenderProviderError("Veo polling request timed out.") from exc
+                raise RenderProviderError(
+                    f"Veo polling request timed out after {int(timeout_s)}s."
+                ) from exc
             except httpx.HTTPError as exc:
                 _code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
                 raise RenderProviderError(f"Veo polling transport error: {msg}") from exc
-            await on_progress(70, provider_id)
+            poll_attempt += 1
+            await on_progress(
+                min(75, 40 + poll_attempt * 5),
+                provider_id,
+                "Waiting for Veo operation",
+            )
 
         if getattr(interaction, "status", "completed") in ("failed", "cancelled"):
-            err_detail = getattr(interaction, "error", None)
+            err_detail = getattr(interaction, "errors", None) or getattr(interaction, "error", None)
             extra = f": {scrub_secrets(str(err_detail), secret_values)}" if err_detail else ""
             raise RenderProviderError(
                 f"Veo render ended with status '{interaction.status}'{extra}."
@@ -352,7 +384,7 @@ class KlingConnector(BaseRenderConnector):
             timeout=httpx.Timeout(self.settings.render_timeout_seconds)
         )
         try:
-            await on_progress(20, None)
+            await on_progress(20, None, "Sending request to Kling")
             try:
                 submit_resp = await client.post(endpoint, json=payload, headers=headers)
             except httpx.RequestError as exc:
@@ -368,7 +400,7 @@ class KlingConnector(BaseRenderConnector):
             if not task_id:
                 raise RenderProviderError("Kling API response missing data.task_id.")
 
-            await on_progress(45, str(task_id))
+            await on_progress(40, str(task_id), "Waiting for Kling operation")
 
             poll_url = f"{endpoint}/{task_id}"
             deadline = time.monotonic() + self.settings.render_timeout_seconds
@@ -401,7 +433,7 @@ class KlingConnector(BaseRenderConnector):
                     msg = task_data.get("task_status_msg") or "Unknown Kling failure."
                     raise RenderProviderError(f"Kling render failed: {msg}")
 
-                await on_progress(70, str(task_id))
+                await on_progress(65, str(task_id), "Waiting for Kling operation")
                 await asyncio.sleep(self.settings.render_poll_interval_seconds)
         finally:
             if owns_client:
@@ -503,22 +535,44 @@ class RenderManager:
         route: RouteDecision,
         brief: ContinuityBrief,
     ) -> None:
-        async def on_progress(pct: int, provider_id: Optional[str]) -> None:
+        async def on_progress(
+            pct: int,
+            provider_id: Optional[str] = None,
+            message: Optional[str] = None,
+        ) -> None:
             await self.job_store.update(
                 job_id,
                 status="processing",
                 progress=pct,
+                message=message,
                 provider_job_id=provider_id,
             )
 
+        timeout_s = float(self.settings.render_timeout_seconds)
         try:
-            await self.job_store.update(job_id, status="processing", progress=10)
-            result = await connector.render(
-                job_id=job_id,
-                request=request,
-                route=route,
-                brief=brief,
-                on_progress=on_progress,
+            await self.job_store.update(
+                job_id,
+                status="processing",
+                progress=10,
+                message=f"Starting {connector.engine_name} render worker",
+            )
+            result = await asyncio.wait_for(
+                connector.render(
+                    job_id=job_id,
+                    request=request,
+                    route=route,
+                    brief=brief,
+                    on_progress=on_progress,
+                ),
+                timeout=timeout_s,
+            )
+
+            await self.job_store.update(
+                job_id,
+                status="processing",
+                progress=80,
+                message="Downloading/extracting frame",
+                provider_job_id=result.provider_job_id,
             )
 
             video_url = result.video_url
@@ -527,20 +581,24 @@ class RenderManager:
                     self._persist_local_video, job_id, result.video_bytes
                 )
 
-            last_frame = await extract_last_frame(
-                video_bytes=result.video_bytes,
-                video_url=None if result.is_mock else result.video_url,
-                previous_reference=request.reference_frame,
-                is_mock=result.is_mock,
-                max_video_bytes=self.settings.max_video_download_bytes,
-                timeout_seconds=self.settings.frame_fetch_timeout_seconds,
-                allow_http=self.settings.allow_http_reference_urls,
+            last_frame = await asyncio.wait_for(
+                extract_last_frame(
+                    video_bytes=result.video_bytes,
+                    video_url=None if result.is_mock else result.video_url,
+                    previous_reference=request.reference_frame,
+                    is_mock=result.is_mock,
+                    max_video_bytes=self.settings.max_video_download_bytes,
+                    timeout_seconds=self.settings.frame_fetch_timeout_seconds,
+                    allow_http=self.settings.allow_http_reference_urls,
+                ),
+                timeout=max(20.0, float(self.settings.frame_fetch_timeout_seconds) + 10.0),
             )
 
             await self.job_store.update(
                 job_id,
                 status="completed",
                 progress=100,
+                message="Completed",
                 video_url=video_url,
                 last_frame=last_frame,
                 provider_job_id=result.provider_job_id,
@@ -557,9 +615,24 @@ class RenderManager:
             await self.job_store.update(
                 job_id,
                 status="failed",
+                message="Cancelled",
                 error="Render job was cancelled during server shutdown.",
             )
             raise
+        except TimeoutError as exc:
+            error_text = f"TimeoutError: Render job timed out after {int(timeout_s)}s."
+            logger.exception(
+                "Render job timed out job_id=%s engine=%s timeout_s=%.0f",
+                job_id,
+                connector.engine_name,
+                timeout_s,
+            )
+            await self.job_store.update(
+                job_id,
+                status="failed",
+                message="Timed out",
+                error=error_text,
+            )
         except Exception as exc:
             secrets = (
                 self.settings.effective_veo_api_key,
@@ -581,6 +654,7 @@ class RenderManager:
             await self.job_store.update(
                 job_id,
                 status="failed",
+                message="Failed",
                 error=error_text,
             )
 

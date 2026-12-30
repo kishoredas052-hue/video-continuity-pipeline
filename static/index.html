@@ -952,7 +952,9 @@
         el("jobProgressText").textContent = `${pct}%`;
 
         const modeLabel = job.is_mock ? "mock render" : job.engine;
-        if (job.status === "completed") {
+        if (job.message) {
+          el("jobMetaText").textContent = job.is_mock ? `${job.message} (${modeLabel})` : job.message;
+        } else if (job.status === "completed") {
           el("jobMetaText").textContent = `Completed (${modeLabel})`;
         } else if (job.status === "failed") {
           el("jobMetaText").textContent = `Failed (${modeLabel})`;

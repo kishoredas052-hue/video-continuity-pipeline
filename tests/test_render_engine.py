@@ -189,10 +189,10 @@ async def test_veo_connector_polls_and_returns_video_bytes():
     req = SceneGenerationRequest.model_validate(_make_request(preferred_engine="veo"))
     route = validate_and_route(req, cfg)
     brief = _make_brief(req, engine="veo")
-    progress_events: list[int] = []
+    progress_events: list[tuple[int, str | None]] = []
 
-    async def on_progress(pct: int, _pid: str | None) -> None:
-        progress_events.append(pct)
+    async def on_progress(pct: int, _pid: str | None = None, msg: str | None = None) -> None:
+        progress_events.append((pct, msg))
 
     connector = VeoConnector(cfg, client=fake_client)
     result = await connector.render(
@@ -206,7 +206,11 @@ async def test_veo_connector_polls_and_returns_video_bytes():
     assert result.provider_job_id == "veo_int_1"
     assert result.video_bytes == _FAKE_MP4
     assert result.is_mock is False
-    assert progress_events == [20, 50, 70]
+    assert progress_events == [
+        (20, "Sending request to Veo"),
+        (40, "Waiting for Veo operation"),
+        (45, "Waiting for Veo operation"),
+    ]
     mock_create.assert_awaited_once()
     mock_get.assert_awaited_once_with("veo_int_1")
 
@@ -305,6 +309,44 @@ async def test_failed_provider_updates_job_status_to_failed():
     assert status_rec is not None
     assert status_rec.status == "failed"
     assert status_rec.error == "RenderProviderError: Simulated upstream outage"
+    mock_log_exc.assert_called_once()
+
+
+@pytest.mark.anyio
+async def test_hanging_veo_worker_times_out_and_marks_failed():
+    cfg = Settings(
+        environment="development",
+        veo_api_key="test-key",
+        render_timeout_seconds=0.08,
+    )
+    store = InMemoryJobStore()
+    registry = RenderEngineRegistry(cfg)
+
+    class HangingConnector(VeoConnector):
+        async def render(self, **kwargs):
+            await kwargs["on_progress"](20, None, "Sending request to Veo")
+            await asyncio.sleep(10)  # Simulate hung SDK socket
+
+    registry.register("veo", HangingConnector(cfg))
+    manager = RenderManager(settings=cfg, job_store=store, registry=registry)
+
+    req = SceneGenerationRequest.model_validate(_make_request(preferred_engine="veo"))
+    route = validate_and_route(req, cfg)
+    brief = _make_brief(req, engine="veo")
+    with patch("app.layers.render_engine.logger.exception") as mock_log_exc:
+        receipt = await manager.submit_job(req, route, brief)
+
+        status_rec = None
+        for _ in range(30):
+            status_rec = await store.get(receipt.job_id)
+            if status_rec and status_rec.status == "failed":
+                break
+            await asyncio.sleep(0.02)
+
+    assert status_rec is not None
+    assert status_rec.status == "failed"
+    assert status_rec.message == "Timed out"
+    assert (status_rec.error or "").startswith("TimeoutError:")
     mock_log_exc.assert_called_once()
 
 

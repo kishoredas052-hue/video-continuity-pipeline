@@ -42,7 +42,7 @@ class Settings(BaseSettings):
         description="If None, defaults to True outside production and False in production.",
     )
     render_poll_interval_seconds: float = Field(default=3.0, gt=0.0, le=60.0)
-    render_timeout_seconds: float = Field(default=180.0, gt=0.0, le=900.0)
+    render_timeout_seconds: float = Field(default=120.0, gt=0.0, le=900.0)
     mock_render_delay_seconds: float = Field(default=0.05, ge=0.0, le=10.0)
     max_video_download_bytes: int = Field(default=50 * 1024 * 1024, gt=0)  # 50 MiB
     media_storage_dir: str = Field(default="/tmp/video_pipeline_media")

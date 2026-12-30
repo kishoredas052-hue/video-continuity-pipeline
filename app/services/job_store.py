@@ -48,6 +48,7 @@ class InMemoryJobStore:
             engine=engine,
             status="queued",
             progress=0,
+            message="Queued",
             continuity_brief=continuity_brief,
             is_mock=is_mock,
             created_at=now,
@@ -72,6 +73,7 @@ class InMemoryJobStore:
         *,
         status: Optional[JobStatus] = None,
         progress: Optional[int] = None,
+        message: Optional[str] = None,
         video_url: Optional[str] = None,
         last_frame: Optional[ExtractedFrameInfo] = None,
         provider_job_id: Optional[str] = None,
@@ -88,6 +90,8 @@ class InMemoryJobStore:
                 updates["status"] = status
             if progress is not None:
                 updates["progress"] = max(0, min(100, progress))
+            if message is not None:
+                updates["message"] = message
             if video_url is not None:
                 updates["video_url"] = video_url
             if last_frame is not None:

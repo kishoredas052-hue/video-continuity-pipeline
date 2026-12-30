@@ -280,6 +280,7 @@ class JobStatusResponse(BaseModel):
     engine: RenderEngine
     status: JobStatus
     progress: int = Field(default=0, ge=0, le=100)
+    message: Optional[str] = None
     video_url: Optional[str] = None
     last_frame: Optional[ExtractedFrameInfo] = None
     continuity_brief: Optional[ContinuityBrief] = None
