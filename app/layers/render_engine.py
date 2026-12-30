@@ -240,7 +240,7 @@ class VeoConnector(BaseRenderConnector):
 
         # If provider returned async in-progress state, poll until completion/failure
         deadline = time.monotonic() + self.settings.render_timeout_seconds
-        while getattr(interaction, "status", "completed") in ("queued", "in_progress"):
+        while getattr(interaction, "status", "completed") in ("queued", "in_progress", "processing"):
             if time.monotonic() >= deadline:
                 raise RenderProviderError("Veo render polling timed out.")
             await asyncio.sleep(self.settings.render_poll_interval_seconds)
@@ -561,11 +561,27 @@ class RenderManager:
             )
             raise
         except Exception as exc:
-            logger.error("Render job failed job_id=%s error=%s", job_id, exc)
+            secrets = (
+                self.settings.effective_veo_api_key,
+                self.settings.gemini_api_key.get_secret_value().strip()
+                if self.settings.is_gemini_configured and self.settings.gemini_api_key
+                else None,
+                self.settings.kling_api_key.get_secret_value().strip()
+                if self.settings.is_kling_configured and self.settings.kling_api_key
+                else None,
+            )
+            safe_msg = scrub_secrets(str(exc), secrets) or type(exc).__name__
+            error_text = f"{type(exc).__name__}: {safe_msg}"
+            logger.exception(
+                "Render job failed job_id=%s engine=%s error=%s",
+                job_id,
+                connector.engine_name,
+                error_text,
+            )
             await self.job_store.update(
                 job_id,
                 status="failed",
-                error=str(exc),
+                error=error_text,
             )
 
     async def shutdown(self) -> None:

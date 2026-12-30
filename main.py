@@ -335,6 +335,52 @@ async def health_check(cfg: Settings = Depends(get_settings)):
     }
 
 
+_KNOWN_PIPELINE_ERRORS = (
+    HTTPException,
+    ContinuityValidationError,
+    FrameValidationError,
+    ReferenceFrameFetchError,
+    GeminiConfigurationError,
+    RenderConfigurationError,
+    GeminiRateLimitError,
+    GeminiUpstreamError,
+    RenderProviderError,
+)
+
+
+def _configured_secrets(cfg: Settings) -> tuple[str | None, ...]:
+    return (
+        cfg.gemini_api_key.get_secret_value().strip() if cfg.gemini_api_key else None,
+        cfg.veo_api_key.get_secret_value().strip() if cfg.veo_api_key else None,
+        cfg.kling_api_key.get_secret_value().strip() if cfg.kling_api_key else None,
+    )
+
+
+def _unexpected_error_response(
+    request: Request,
+    exc: Exception,
+    cfg: Settings,
+    context_label: str,
+) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", None)
+    safe_msg = scrub_secrets(str(exc), _configured_secrets(cfg)) or exc.__class__.__name__
+    logger.exception(
+        "Unhandled error in %s request_id=%s type=%s detail=%s",
+        context_label,
+        request_id,
+        type(exc).__name__,
+        safe_msg,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "error": "internal_server_error",
+            "detail": f"{type(exc).__name__}: {safe_msg}",
+            "request_id": request_id,
+        },
+    )
+
+
 @app.post(
     "/api/v1/scenes/validate",
     response_model=SceneGenerationResponse,
@@ -347,14 +393,19 @@ async def validate_scene(
     cfg: Settings = Depends(get_settings),
 ) -> SceneGenerationResponse:
     """Layer 1 + Layer 2 only: validate frame & continuity state without invoking Layer 3/4."""
-    route = validate_and_route(payload, cfg)
-    return SceneGenerationResponse(
-        request_id=request.state.request_id,
-        session_id=payload.continuity_state.session_id,
-        scene_index=payload.continuity_state.scene_index,
-        status="validated_and_routed",
-        route_decision=route,
-    )
+    try:
+        route = validate_and_route(payload, cfg)
+        return SceneGenerationResponse(
+            request_id=request.state.request_id,
+            session_id=payload.continuity_state.session_id,
+            scene_index=payload.continuity_state.scene_index,
+            status="validated_and_routed",
+            route_decision=route,
+        )
+    except _KNOWN_PIPELINE_ERRORS:
+        raise
+    except Exception as exc:
+        return _unexpected_error_response(request, exc, cfg, "/api/v1/scenes/validate")
 
 
 @app.post(
@@ -371,36 +422,41 @@ async def generate_scene(
     render_manager: RenderManager = Depends(get_render_manager),
 ) -> SceneGenerationResponse:
     """Full 4-layer entry point returning 202 immediately with a pollable job receipt."""
-    # Layer 2: Validation & Routing
-    route = validate_and_route(payload, cfg)
+    try:
+        # Layer 2: Validation & Routing
+        route = validate_and_route(payload, cfg)
 
-    # Layer 3: Gemini Orchestrator (Frame Conditioning analysis)
-    brief = await orchestrator.build_continuity_brief(payload, route)
+        # Layer 3: Gemini Orchestrator (Frame Conditioning analysis)
+        brief = await orchestrator.build_continuity_brief(payload, route)
 
-    # Layer 4: Non-blocking async job submission to Veo / Kling
-    receipt = await render_manager.submit_job(payload, route, brief)
+        # Layer 4: Non-blocking async job submission to Veo / Kling
+        receipt = await render_manager.submit_job(payload, route, brief)
 
-    logger.info(
-        "Queued job_id=%s request_id=%s session=%s scene=%d mode=%s engine=%s analysis=%s mock=%s",
-        receipt.job_id,
-        request.state.request_id,
-        payload.continuity_state.session_id,
-        payload.continuity_state.scene_index,
-        route.conditioning_mode,
-        brief.recommended_engine,
-        brief.analysis_mode,
-        receipt.is_mock,
-    )
+        logger.info(
+            "Queued job_id=%s request_id=%s session=%s scene=%d mode=%s engine=%s analysis=%s mock=%s",
+            receipt.job_id,
+            request.state.request_id,
+            payload.continuity_state.session_id,
+            payload.continuity_state.scene_index,
+            route.conditioning_mode,
+            brief.recommended_engine,
+            brief.analysis_mode,
+            receipt.is_mock,
+        )
 
-    return SceneGenerationResponse(
-        request_id=request.state.request_id,
-        session_id=payload.continuity_state.session_id,
-        scene_index=payload.continuity_state.scene_index,
-        status="queued",
-        route_decision=route,
-        continuity_brief=brief,
-        render_job=receipt,
-    )
+        return SceneGenerationResponse(
+            request_id=request.state.request_id,
+            session_id=payload.continuity_state.session_id,
+            scene_index=payload.continuity_state.scene_index,
+            status="queued",
+            route_decision=route,
+            continuity_brief=brief,
+            render_job=receipt,
+        )
+    except _KNOWN_PIPELINE_ERRORS:
+        raise
+    except Exception as exc:
+        return _unexpected_error_response(request, exc, cfg, "/api/v1/scenes/generate")
 
 
 @app.get(

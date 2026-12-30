@@ -1105,14 +1105,38 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
           });
-          const data = await resp.json().catch(() => ({}));
+          const rawText = await resp.text();
+          let data = {};
+          if (rawText) {
+            try {
+              data = JSON.parse(rawText);
+            } catch (_parseErr) {
+              data = {};
+            }
+          }
           if (!resp.ok) {
-            const detail =
-              typeof data.detail === "string"
-                ? data.detail
-                : Array.isArray(data.detail)
-                ? data.detail.map((d) => d.msg).join("; ")
-                : data.error || `Request failed (HTTP ${resp.status})`;
+            let detail = "";
+            if (typeof data.detail === "string" && data.detail.trim()) {
+              detail = data.detail.trim();
+            } else if (Array.isArray(data.detail) && data.detail.length > 0) {
+              detail = data.detail
+                .map((d) => {
+                  const loc = Array.isArray(d.loc) ? d.loc.slice(1).join(".") : "";
+                  return loc ? `${loc}: ${d.msg}` : d.msg;
+                })
+                .join("; ");
+            } else if (typeof data.message === "string" && data.message.trim()) {
+              detail = data.message.trim();
+            } else if (typeof data.error === "string" && data.error.trim()) {
+              detail = data.error.trim();
+            } else if (rawText && rawText.trim()) {
+              detail = rawText.trim().slice(0, 300);
+            } else {
+              detail = `Request failed (HTTP ${resp.status})`;
+            }
+            if (data.request_id) {
+              detail = `${detail} (request_id: ${data.request_id})`;
+            }
             showBanner(
               "error",
               data.error ? data.error.replace(/_/g, " ") : `HTTP ${resp.status}`,

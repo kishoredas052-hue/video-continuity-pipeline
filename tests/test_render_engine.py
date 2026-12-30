@@ -283,6 +283,7 @@ async def test_failed_provider_updates_job_status_to_failed():
 
     class FailingConnector(VeoConnector):
         async def render(self, **kwargs):
+            await kwargs["on_progress"](20, None)
             raise RenderProviderError("Simulated upstream outage")
 
     registry.register("veo", FailingConnector(cfg))
@@ -291,18 +292,20 @@ async def test_failed_provider_updates_job_status_to_failed():
     req = SceneGenerationRequest.model_validate(_make_request(preferred_engine="veo"))
     route = validate_and_route(req, cfg)
     brief = _make_brief(req, engine="veo")
-    receipt = await manager.submit_job(req, route, brief)
+    with patch("app.layers.render_engine.logger.exception") as mock_log_exc:
+        receipt = await manager.submit_job(req, route, brief)
 
-    # Allow background task to finish
-    for _ in range(20):
-        status_rec = await store.get(receipt.job_id)
-        if status_rec and status_rec.status == "failed":
-            break
-        await asyncio.sleep(0.01)
+        # Allow background task to finish
+        for _ in range(20):
+            status_rec = await store.get(receipt.job_id)
+            if status_rec and status_rec.status == "failed":
+                break
+            await asyncio.sleep(0.01)
 
     assert status_rec is not None
     assert status_rec.status == "failed"
-    assert "Simulated upstream outage" in (status_rec.error or "")
+    assert status_rec.error == "RenderProviderError: Simulated upstream outage"
+    mock_log_exc.assert_called_once()
 
 
 @pytest.mark.anyio

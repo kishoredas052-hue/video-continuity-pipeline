@@ -345,13 +345,22 @@ def test_interactions_api_errors_mapped_cleanly_without_raw_500():
         assert r3.status_code == 502
         assert "HTTP 401" in r3.json()["detail"]
 
-        # Unexpected exception -> structured JSON 500 (never plain text)
+        # Unexpected exception on /generate -> structured JSON 500 with exact Type: message
         mock_create.side_effect = RuntimeError(f"boom with {secret}")
         r4 = client.post("/api/v1/scenes/generate", json=_sample_request_body())
         assert r4.status_code == 500
         body4 = r4.json()
         assert body4["error"] == "internal_server_error"
-        assert "RuntimeError" in body4["detail"]
+        assert body4["detail"].startswith("RuntimeError: boom with ")
         assert secret not in body4["detail"]
+
+        # Unexpected exception on /validate -> structured JSON 500 with exact Type: message
+        with patch("main.validate_and_route", side_effect=ValueError(f"bad state {secret}")):
+            r5 = client.post("/api/v1/scenes/validate", json=_sample_request_body())
+        assert r5.status_code == 500
+        body5 = r5.json()
+        assert body5["error"] == "internal_server_error"
+        assert body5["detail"].startswith("ValueError: bad state ")
+        assert secret not in body5["detail"]
     finally:
         app.dependency_overrides.clear()
