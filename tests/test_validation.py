@@ -31,6 +31,7 @@ def test_root_and_docs_available():
     root_body = root_resp.json()
     assert root_body["status"] == "online"
     assert root_body["service"] == "video-continuity-pipeline"
+    assert root_body["ui"] == "/ui"
     assert root_body["health"] == "/health"
     assert root_body["docs"] == "/docs"
 
@@ -41,6 +42,12 @@ def test_root_and_docs_available():
     openapi_resp = client.get("/openapi.json")
     assert openapi_resp.status_code == 200
     assert openapi_resp.json()["info"]["title"] == "Video Continuity Pipeline"
+
+    ui_resp = client.get("/ui")
+    assert ui_resp.status_code == 200
+    assert "text/html" in ui_resp.headers["content-type"]
+    assert "Continuity Studio" in ui_resp.text
+    assert "Use Last Frame for Next Scene" in ui_resp.text
 
 
 def test_opening_scene_without_frame_routes_text_to_video():

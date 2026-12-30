@@ -228,16 +228,31 @@ def get_render_manager() -> RenderManager:
     return render_manager_singleton
 
 
+_STATIC_UI_PATH = Path(__file__).resolve().parent / "static" / "index.html"
+
+
 @app.get("/", tags=["system"])
 async def root(cfg: Settings = Depends(get_settings)):
-    """Root status endpoint pointing clients to health and interactive API docs."""
+    """Root status endpoint pointing clients to health, UI, and interactive API docs."""
     return {
         "status": "online",
         "service": "video-continuity-pipeline",
         "version": cfg.app_version,
+        "ui": "/ui",
         "docs": "/docs",
         "health": "/health",
     }
+
+
+@app.get("/ui", include_in_schema=False)
+async def mobile_ui():
+    """Serve the mobile-friendly single-page testing UI."""
+    if not _STATIC_UI_PATH.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="UI bundle not found.",
+        )
+    return FileResponse(_STATIC_UI_PATH, media_type="text/html")
 
 
 @app.get("/health", tags=["system"])

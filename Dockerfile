@@ -17,9 +17,10 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application source
+# Copy application source and mobile web UI
 COPY main.py .
 COPY app/ ./app/
+COPY static/ ./static/
 
 # Run as a non-root user and ensure temporary media directory is writable
 RUN adduser --disabled-password --gecos "" --uid 10001 appuser \
