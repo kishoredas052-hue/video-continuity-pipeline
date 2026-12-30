@@ -25,6 +25,20 @@ def test_health_does_not_leak_secrets():
     assert "gemini_api_key" not in str(body).lower()
 
 
+def test_root_and_docs_available():
+    root_resp = client.get("/")
+    assert root_resp.status_code == 200
+    root_body = root_resp.json()
+    assert root_body["status"] == "online"
+    assert root_body["service"] == "video-continuity-pipeline"
+    assert root_body["health"] == "/health"
+    assert root_body["docs"] == "/docs"
+
+    docs_resp = client.get("/docs")
+    assert docs_resp.status_code == 200
+    assert "Swagger UI" in docs_resp.text
+
+
 def test_opening_scene_without_frame_routes_text_to_video():
     resp = client.post(
         "/api/v1/scenes/validate",

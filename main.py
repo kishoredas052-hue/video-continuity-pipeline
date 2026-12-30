@@ -227,6 +227,18 @@ def get_render_manager() -> RenderManager:
     return render_manager_singleton
 
 
+@app.get("/", tags=["system"])
+async def root(cfg: Settings = Depends(get_settings)):
+    """Root status endpoint pointing clients to health and interactive API docs."""
+    return {
+        "status": "online",
+        "service": "video-continuity-pipeline",
+        "version": cfg.app_version,
+        "docs": "/docs",
+        "health": "/health",
+    }
+
+
 @app.get("/health", tags=["system"])
 async def health_check(cfg: Settings = Depends(get_settings)):
     """Liveness endpoint for Render.com health checks (never exposes secrets)."""
