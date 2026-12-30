@@ -100,7 +100,12 @@ def _sample_request_body(
 
 
 def test_live_gemini_multimodal_structured_output_via_route():
-    cfg = Settings(environment="development", gemini_api_key="test-key", gemini_model="gemini-helium")
+    cfg = Settings(
+        environment="development",
+        gemini_api_key="test-key",
+        gemini_model="gemini-3.5-flash-lite",
+        gemini_thinking_level="minimal",
+    )
     fake_client, mock_create = _make_fake_client(_sample_gemini_json(recommended_engine="veo"))
     orch = GeminiOrchestrator(cfg, client=fake_client)
 
@@ -118,7 +123,7 @@ def test_live_gemini_multimodal_structured_output_via_route():
     assert brief["analysis_mode"] == "gemini_live"
     assert brief["used_fallback"] is False
     assert brief["is_placeholder"] is False
-    assert brief["model_used"] == "gemini-helium"
+    assert brief["model_used"] == "gemini-3.5-flash-lite"
     assert "brass umbrella" in brief["enhanced_prompt"]
     assert "missing brass umbrella" in brief["negative_prompt"]
     assert len(brief["consistency_notes"]) == 2
@@ -132,17 +137,23 @@ def test_live_gemini_multimodal_structured_output_via_route():
     assert updated["camera_state"]["shot_type"] == "medium close-up"
     assert updated["props_locks"] == ["folded brass umbrella"]
 
-    # Verify multimodal payload + JSON schema + interaction chaining passed to SDK
+    # Verify multimodal payload + thinking_level + JSON schema + interaction chaining
     mock_create.assert_awaited_once()
     kwargs = mock_create.call_args.kwargs
-    assert kwargs["model"] == "gemini-helium"
+    assert kwargs["model"] == "gemini-3.5-flash-lite"
+    assert kwargs["generation_config"] == {"thinking_level": "minimal"}
     assert kwargs["previous_interaction_id"] == "int_prev_001"
     assert kwargs["response_format"]["mime_type"] == "application/json"
     assert kwargs["response_format"]["type"] == "text"
     parts = kwargs["input"]
-    assert any(p["type"] == "text" and "props_locks" in p["text"] for p in parts)
+    text_parts = [p for p in parts if p["type"] == "text"]
+    assert text_parts and "props_locks" in text_parts[0]["text"]
+    assert _TINY_PNG_B64 not in text_parts[0]["text"]
     assert any(
-        p["type"] == "image" and p["mime_type"] == "image/png" and p["data"] == _TINY_PNG_B64
+        p["type"] == "image"
+        and p["mime_type"] == "image/png"
+        and p["data"] == _TINY_PNG_B64
+        and p.get("resolution") == "medium"
         for p in parts
     )
 

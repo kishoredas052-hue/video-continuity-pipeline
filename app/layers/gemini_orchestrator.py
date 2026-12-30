@@ -7,9 +7,12 @@ the persistent `continuity_state` into a structured continuity brief tailored fo
 Veo / Kling.
 """
 
+import asyncio
 import base64
+from datetime import datetime, timezone
 import json
 import logging
+import time
 from typing import Optional
 
 from google import genai
@@ -156,19 +159,23 @@ class GeminiOrchestrator:
     async def _resolve_reference_image(
         self,
         request: SceneGenerationRequest,
-    ) -> Optional[tuple[str, SupportedImageMime]]:
-        """Return (base64_str, mime_type) for the reference frame, if present."""
+    ) -> Optional[tuple[int, str, SupportedImageMime]]:
+        """Return (raw_byte_size, base64_str, mime_type) for the reference frame."""
         ref = request.reference_frame
         if ref is None:
             return None
 
         if ref.base64_data is not None:
-            raw_bytes, mime_type = decode_base64_frame(
-                raw_input=ref.base64_data,
-                max_bytes=self.settings.max_reference_frame_bytes,
-                declared_mime=ref.mime_type,
+            raw_bytes, mime_type = await asyncio.to_thread(
+                decode_base64_frame,
+                ref.base64_data,
+                self.settings.max_reference_frame_bytes,
+                ref.mime_type,
             )
-            return base64.b64encode(raw_bytes).decode("ascii"), mime_type
+            b64_str = await asyncio.to_thread(
+                lambda: base64.b64encode(raw_bytes).decode("ascii")
+            )
+            return len(raw_bytes), b64_str, mime_type
 
         if ref.url is not None:
             raw_bytes, mime_type = await fetch_reference_frame_bytes(
@@ -178,9 +185,27 @@ class GeminiOrchestrator:
                 allow_http=self.settings.allow_http_reference_urls,
                 declared_mime=ref.mime_type,
             )
-            return base64.b64encode(raw_bytes).decode("ascii"), mime_type
+            b64_str = await asyncio.to_thread(
+                lambda: base64.b64encode(raw_bytes).decode("ascii")
+            )
+            return len(raw_bytes), b64_str, mime_type
 
         return None
+
+    @staticmethod
+    def _resolve_thinking_level(model: str, configured: Optional[str]) -> Optional[str]:
+        """Map configured thinking level safely for the target Gemini model."""
+        if not configured:
+            return None
+        level = configured.strip().lower()
+        if not level:
+            return None
+        # Gemini 4 and Gemini 3.8 Flash do not support 'minimal'; fall back to 'low'.
+        if level == "minimal" and (
+            model.startswith("gemini-4") or model.startswith("gemini-3.8-flash")
+        ):
+            return "low"
+        return level
 
     def _build_text_prompt(
         self,
@@ -330,18 +355,24 @@ class GeminiOrchestrator:
             has_image=resolved_image is not None,
         )
 
+        image_bytes = 0
         content_parts: list[dict[str, str]] = [{"type": "text", "text": text_prompt}]
         if resolved_image is not None:
-            b64_data, mime_type = resolved_image
+            image_bytes, b64_data, mime_type = resolved_image
             content_parts.append(
                 {
                     "type": "image",
                     "data": b64_data,
                     "mime_type": mime_type,
+                    "resolution": "medium",
                 }
             )
 
         timeout_s = float(self.settings.gemini_timeout_seconds)
+        thinking_level = self._resolve_thinking_level(
+            self.settings.gemini_model,
+            self.settings.gemini_thinking_level,
+        )
         call_kwargs: dict[str, object] = {
             "model": self.settings.gemini_model,
             "system_instruction": _SYSTEM_INSTRUCTION,
@@ -354,6 +385,8 @@ class GeminiOrchestrator:
             "timeout": timeout_s,
             "automatic_continuation": False,
         }
+        if thinking_level:
+            call_kwargs["generation_config"] = {"thinking_level": thinking_level}
         if request.continuity_state.previous_interaction_id:
             call_kwargs["previous_interaction_id"] = (
                 request.continuity_state.previous_interaction_id
@@ -365,24 +398,34 @@ class GeminiOrchestrator:
             else None,
         )
 
+        start_utc = datetime.now(timezone.utc).isoformat()
+        t_start = time.monotonic()
+        outcome = "error"
         logger.info(
-            "Calling Gemini model=%s has_image=%s image_b64_chars=%d timeout_s=%.0f",
+            "Gemini request start=%s model=%s thinking_level=%s image_bytes=%d timeout_s=%.0f",
+            start_utc,
             self.settings.gemini_model,
-            resolved_image is not None,
-            len(resolved_image[0]) if resolved_image is not None else 0,
+            thinking_level or "default",
+            image_bytes,
             timeout_s,
         )
 
         client = self._get_client()
         try:
-            interaction = await client.aio.interactions.create(**call_kwargs)
+            interaction = await asyncio.wait_for(
+                client.aio.interactions.create(**call_kwargs),
+                timeout=timeout_s,
+            )
+            outcome = "ok"
         except interactions_errors.RateLimitError as exc:
+            outcome = "rate_limited"
             _code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
             logger.warning("Gemini Interactions rate limit hit (429): %s", msg)
             raise GeminiRateLimitError(
                 f"Gemini API rate limit exceeded: {msg}"
             ) from exc
         except interactions_errors.APITimeoutError as exc:
+            outcome = "timeout"
             logger.error("Gemini Interactions API timed out after %.0fs.", timeout_s)
             raise GeminiUpstreamError(
                 f"Gemini API request timed out after {int(timeout_s)}s while analyzing continuity."
@@ -396,6 +439,7 @@ class GeminiOrchestrator:
         except (interactions_errors.APIError, genai_errors.APIError) as exc:
             status_code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
             if status_code == 429:
+                outcome = "rate_limited"
                 logger.warning("Gemini API rate limit hit (429): %s", msg)
                 raise GeminiRateLimitError(
                     f"Gemini API rate limit exceeded: {msg}"
@@ -410,6 +454,7 @@ class GeminiOrchestrator:
             code_label = f"HTTP {status_code}" if status_code is not None else "API error"
             raise GeminiUpstreamError(f"Gemini API failed ({code_label}): {msg}") from exc
         except (httpx.TimeoutException, TimeoutError) as exc:
+            outcome = "timeout"
             logger.error("Gemini API request timed out after %.0fs.", timeout_s)
             raise GeminiUpstreamError(
                 f"Gemini API request timed out after {int(timeout_s)}s while analyzing continuity."
@@ -418,6 +463,15 @@ class GeminiOrchestrator:
             _code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
             logger.error("Gemini HTTP transport error: %s", msg)
             raise GeminiUpstreamError(f"Gemini API transport error: {msg}") from exc
+        finally:
+            elapsed_s = time.monotonic() - t_start
+            logger.info(
+                "Gemini request finished outcome=%s model=%s image_bytes=%d elapsed_s=%.2f",
+                outcome,
+                self.settings.gemini_model,
+                image_bytes,
+                elapsed_s,
+            )
 
         raw_text = getattr(interaction, "output_text", None)
         if not raw_text:
