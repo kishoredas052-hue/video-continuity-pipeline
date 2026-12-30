@@ -38,6 +38,10 @@ def test_root_and_docs_available():
     assert docs_resp.status_code == 200
     assert "Swagger UI" in docs_resp.text
 
+    openapi_resp = client.get("/openapi.json")
+    assert openapi_resp.status_code == 200
+    assert openapi_resp.json()["info"]["title"] == "Video Continuity Pipeline"
+
 
 def test_opening_scene_without_frame_routes_text_to_video():
     resp = client.post(
