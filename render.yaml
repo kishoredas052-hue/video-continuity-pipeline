@@ -1,0 +1,29 @@
+# Render.com Blueprint configured for Docker deployment with ffmpeg included.
+# Set secret env vars (sync: false) in the Render Dashboard after connecting GitHub.
+services:
+  - type: web
+    name: video-continuity-pipeline
+    env: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: GEMINI_MODEL
+        value: gemini-helium
+      - key: VEO_MODEL
+        value: gemini-omni-1.2-flash
+      - key: KLING_MODEL
+        value: kling-v1-6
+      - key: MEDIA_STORAGE_DIR
+        value: /tmp/video_pipeline_media
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: VEO_API_KEY
+        sync: false
+      - key: KLING_API_KEY
+        sync: false

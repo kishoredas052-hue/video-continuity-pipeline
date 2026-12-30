@@ -1,0 +1,20 @@
+# Version control & local environments
+.git
+.gitignore
+.venv
+venv
+.env
+.env.*
+!.env.example
+
+# Python caches & test artifacts
+__pycache__
+*.py[cod]
+*.egg-info
+.pytest_cache
+tests
+
+# Render / IDE / misc
+render.yaml
+.DS_Store
+*.log

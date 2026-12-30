@@ -1,0 +1,401 @@
+"""Layer 3: Gemini Orchestrator (Decision & Continuity Logic).
+
+Uses the official `google-genai` Interactions API (`client.aio.interactions.create`)
+to perform multimodal Frame Conditioning analysis: combining the current scene
+prompt, the previous shot's reference frame (base64 or safely fetched URL), and
+the persistent `continuity_state` into a structured continuity brief tailored for
+Veo / Kling.
+"""
+
+import base64
+import json
+import logging
+from typing import Optional
+
+from google import genai
+from google.genai import errors as genai_errors
+import httpx
+from pydantic import BaseModel, Field, ValidationError
+
+from app.config import Settings
+from app.schemas.pipeline import (
+    CameraState,
+    ContinuityBrief,
+    ContinuityState,
+    RenderEngine,
+    RouteDecision,
+    SceneGenerationRequest,
+    SupportedImageMime,
+)
+from app.utils.frame_utils import (
+    decode_base64_frame,
+    fetch_reference_frame_bytes,
+)
+
+logger = logging.getLogger("video_pipeline.orchestrator")
+
+_SYSTEM_INSTRUCTION = """You are a senior cinematography continuity supervisor for a frame-conditioned AI video generation pipeline (targeting Veo and Kling).
+
+Your task:
+1. Carefully inspect the reference frame image (when provided) alongside the current continuity_state and incoming scene_prompt.
+2. Detect every continuity cue visible in the reference frame: subject face/hair/build/wardrobe, held or foreground props, environment architecture/layout, lighting direction/hardness/color temperature, dominant color palette, and camera framing/angle/lens feel.
+3. Produce an `enhanced_prompt` written as a crisp, cohesive, cinematic video-generation prompt that starts seamlessly from the reference frame and executes the new action in `scene_prompt` without breaking visual continuity.
+4. Return `negative_prompt` listing concrete visual mismatches to prevent (e.g. wardrobe changes, extra/missing props, shifted light direction, flipped screen direction, sudden lens warp, altered background layout).
+5. Return `consistency_notes` summarizing any visual drift risks you detected (between the prompt, continuity_state, and reference frame) and exactly how your prompt fixes them.
+6. Return updated lock fields reflecting the continuity state that should carry forward into the *next* scene after this clip finishes.
+7. Keep `recommended_engine` as `"veo"` or `"kling"` based on the shot requirements (unless overridden by the caller).
+
+Rules:
+- Treat the reference frame as visual ground truth when it conflicts with vague prompt text.
+- Preserve existing non-empty locks unless the scene_prompt explicitly calls for a change (e.g., removing a jacket or entering a new room).
+- Never invent dialogue, subtitles, or watermarks.
+- Keep notes concise and actionable for mobile client display."""
+
+
+class GeminiOrchestratorError(RuntimeError):
+    """Base error for Layer 3 orchestration failures."""
+
+
+class GeminiConfigurationError(GeminiOrchestratorError):
+    """Raised when GEMINI_API_KEY is missing in an environment that disallows fallback."""
+
+
+class GeminiRateLimitError(GeminiOrchestratorError):
+    """Raised when Gemini API returns HTTP 429 / quota exhaustion."""
+
+
+class GeminiUpstreamError(GeminiOrchestratorError):
+    """Raised when Gemini API returns an error, times out, or produces invalid output."""
+
+
+class _CameraStateOutput(BaseModel):
+    shot_type: Optional[str] = Field(default=None)
+    angle: Optional[str] = Field(default=None)
+    movement: Optional[str] = Field(default=None)
+    lens_mm: Optional[int] = Field(default=None, ge=12, le=200)
+
+
+class _GeminiContinuityPayload(BaseModel):
+    """Strict structured JSON schema requested from Gemini.
+
+    Server-owned fields (session_id, scene_index, aspect_ratio, duration_seconds,
+    seed, previous_job_id) are intentionally excluded so the LLM cannot mutate them.
+    """
+
+    enhanced_prompt: str = Field(min_length=10, max_length=3000)
+    negative_prompt: str = Field(min_length=3, max_length=1500)
+    consistency_notes: list[str] = Field(default_factory=list, max_length=10)
+    recommended_engine: RenderEngine
+    updated_subject_locks: list[str] = Field(default_factory=list, max_length=20)
+    updated_props_locks: list[str] = Field(default_factory=list, max_length=20)
+    updated_environment_lock: Optional[str] = Field(default=None, max_length=500)
+    updated_lighting_profile: Optional[str] = Field(default=None, max_length=300)
+    updated_color_palette: list[str] = Field(default_factory=list, max_length=10)
+    updated_camera_state: Optional[_CameraStateOutput] = None
+
+
+class GeminiOrchestrator:
+    """Decision & Continuity logic layer powered by the Gemini Interactions API."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        client: Optional[genai.Client] = None,
+    ) -> None:
+        self.settings = settings
+        self._client = client
+        self._owns_client = False
+
+    def _get_client(self) -> genai.Client:
+        if self._client is not None:
+            return self._client
+        if not self.settings.is_gemini_configured:
+            raise GeminiConfigurationError("GEMINI_API_KEY is not configured.")
+        api_key = self.settings.gemini_api_key.get_secret_value().strip()
+        self._client = genai.Client(api_key=api_key)
+        self._owns_client = True
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close the underlying async SDK HTTP client if owned by this orchestrator."""
+        if self._client is not None and self._owns_client:
+            await self._client.aio.aclose()
+            self._client = None
+            self._owns_client = False
+
+    async def _resolve_reference_image(
+        self,
+        request: SceneGenerationRequest,
+    ) -> Optional[tuple[str, SupportedImageMime]]:
+        """Return (base64_str, mime_type) for the reference frame, if present."""
+        ref = request.reference_frame
+        if ref is None:
+            return None
+
+        if ref.base64_data is not None:
+            raw_bytes, mime_type = decode_base64_frame(
+                raw_input=ref.base64_data,
+                max_bytes=self.settings.max_reference_frame_bytes,
+                declared_mime=ref.mime_type,
+            )
+            return base64.b64encode(raw_bytes).decode("ascii"), mime_type
+
+        if ref.url is not None:
+            raw_bytes, mime_type = await fetch_reference_frame_bytes(
+                url_str=str(ref.url),
+                max_bytes=self.settings.max_reference_frame_bytes,
+                timeout_seconds=self.settings.frame_fetch_timeout_seconds,
+                allow_http=self.settings.allow_http_reference_urls,
+                declared_mime=ref.mime_type,
+            )
+            return base64.b64encode(raw_bytes).decode("ascii"), mime_type
+
+        return None
+
+    def _build_text_prompt(
+        self,
+        request: SceneGenerationRequest,
+        route: RouteDecision,
+        has_image: bool,
+    ) -> str:
+        state = request.continuity_state
+        context = {
+            "scene_prompt": request.scene_prompt,
+            "preferred_engine": request.preferred_engine,
+            "layer_2_route_hint": route.selected_engine,
+            "conditioning_mode": route.conditioning_mode,
+            "conditioning_strength": request.conditioning_strength,
+            "has_reference_frame": has_image,
+            "reference_frame_role": (
+                request.reference_frame.frame_role if request.reference_frame else None
+            ),
+            "layer_2_warnings": route.warnings,
+            "continuity_state": {
+                "scene_index": state.scene_index,
+                "subject_locks": state.subject_locks,
+                "props_locks": state.props_locks,
+                "environment_lock": state.environment_lock,
+                "lighting_profile": state.lighting_profile,
+                "color_palette": state.color_palette,
+                "camera_state": (
+                    state.camera_state.model_dump(exclude_none=True)
+                    if state.camera_state
+                    else None
+                ),
+                "aspect_ratio": state.aspect_ratio,
+                "duration_seconds": state.duration_seconds,
+            },
+        }
+        return (
+            "Analyze the scene context"
+            + (" and the attached reference frame image" if has_image else "")
+            + " to produce the Frame Conditioning brief for the next video clip.\n\n"
+            + json.dumps(context, indent=2)
+        )
+
+    def _merge_continuity_state(
+        self,
+        original: ContinuityState,
+        gemini_output: _GeminiContinuityPayload,
+        interaction_id: Optional[str],
+    ) -> ContinuityState:
+        """Deterministically merge Gemini updates while protecting server-owned fields."""
+        merged_camera: Optional[CameraState] = original.camera_state
+        if gemini_output.updated_camera_state is not None:
+            merged_camera = CameraState(
+                shot_type=gemini_output.updated_camera_state.shot_type,
+                angle=gemini_output.updated_camera_state.angle,
+                movement=gemini_output.updated_camera_state.movement,
+                lens_mm=gemini_output.updated_camera_state.lens_mm,
+            )
+
+        return original.model_copy(
+            update={
+                "subject_locks": gemini_output.updated_subject_locks or original.subject_locks,
+                "props_locks": gemini_output.updated_props_locks or original.props_locks,
+                "environment_lock": (
+                    gemini_output.updated_environment_lock or original.environment_lock
+                ),
+                "lighting_profile": (
+                    gemini_output.updated_lighting_profile or original.lighting_profile
+                ),
+                "color_palette": gemini_output.updated_color_palette or original.color_palette,
+                "camera_state": merged_camera,
+                "previous_interaction_id": interaction_id or original.previous_interaction_id,
+            }
+        )
+
+    def _build_fallback_brief(
+        self,
+        request: SceneGenerationRequest,
+        route: RouteDecision,
+    ) -> ContinuityBrief:
+        """Deterministic local-testing fallback when GEMINI_API_KEY is not configured."""
+        state = request.continuity_state
+        prompt_parts = [request.scene_prompt]
+
+        if state.subject_locks:
+            prompt_parts.append(f"Subjects: {', '.join(state.subject_locks)}.")
+        if state.props_locks:
+            prompt_parts.append(f"Props: {', '.join(state.props_locks)}.")
+        if state.environment_lock:
+            prompt_parts.append(f"Environment: {state.environment_lock}.")
+        if state.lighting_profile:
+            prompt_parts.append(f"Lighting: {state.lighting_profile}.")
+        if state.camera_state:
+            cam_bits = [
+                state.camera_state.shot_type,
+                state.camera_state.angle,
+                state.camera_state.movement,
+                f"{state.camera_state.lens_mm}mm" if state.camera_state.lens_mm else None,
+            ]
+            cam_desc = ", ".join(bit for bit in cam_bits if bit)
+            if cam_desc:
+                prompt_parts.append(f"Camera: {cam_desc}.")
+
+        notes = [
+            "Fallback mode active: GEMINI_API_KEY is not set; visual reference frame was not analyzed by Gemini.",
+            "Enhanced prompt was assembled deterministically from existing continuity_state locks.",
+        ]
+        notes.extend(route.warnings)
+
+        return ContinuityBrief(
+            enhanced_prompt=" ".join(prompt_parts),
+            updated_continuity_state=state.model_copy(deep=True),
+            consistency_notes=notes,
+            negative_prompt=(
+                "wardrobe change, altered face or hairstyle, missing props, "
+                "sudden lighting shift, background geometry jump, flicker, watermark"
+            ),
+            recommended_engine=route.selected_engine,
+            updated_interaction_id=state.previous_interaction_id,
+            analysis_mode="fallback_no_api_key",
+            model_used=None,
+            used_fallback=True,
+            is_placeholder=True,
+        )
+
+    async def build_continuity_brief(
+        self,
+        request: SceneGenerationRequest,
+        route: RouteDecision,
+    ) -> ContinuityBrief:
+        """Analyze prompt, reference frame, and continuity_state via Gemini API."""
+        # Allow clean local testing without GEMINI_API_KEY (disabled by default in production)
+        if not self.settings.is_gemini_configured and self._client is None:
+            if self.settings.allow_missing_key_fallback:
+                logger.warning(
+                    "GEMINI_API_KEY missing; returning deterministic local fallback brief."
+                )
+                return self._build_fallback_brief(request, route)
+            raise GeminiConfigurationError(
+                "GEMINI_API_KEY must be configured in production."
+            )
+
+        # Fetch/decode reference frame safely (SSRF DNS/redirect guards + magic bytes)
+        resolved_image = await self._resolve_reference_image(request)
+        text_prompt = self._build_text_prompt(
+            request=request,
+            route=route,
+            has_image=resolved_image is not None,
+        )
+
+        content_parts: list[dict[str, str]] = [{"type": "text", "text": text_prompt}]
+        if resolved_image is not None:
+            b64_data, mime_type = resolved_image
+            content_parts.append(
+                {
+                    "type": "image",
+                    "data": b64_data,
+                    "mime_type": mime_type,
+                }
+            )
+
+        call_kwargs: dict[str, object] = {
+            "model": self.settings.gemini_model,
+            "system_instruction": _SYSTEM_INSTRUCTION,
+            "input": content_parts,
+            "response_format": {
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": _GeminiContinuityPayload.model_json_schema(),
+            },
+            "timeout": httpx.Timeout(self.settings.gemini_timeout_seconds),
+        }
+        if request.continuity_state.previous_interaction_id:
+            call_kwargs["previous_interaction_id"] = (
+                request.continuity_state.previous_interaction_id
+            )
+
+        client = self._get_client()
+        try:
+            interaction = await client.aio.interactions.create(**call_kwargs)
+        except genai_errors.ClientError as exc:
+            if exc.code == 429:
+                logger.warning("Gemini API rate limit hit (status=429).")
+                raise GeminiRateLimitError(
+                    "Gemini API rate limit exceeded. Please retry shortly."
+                ) from exc
+            logger.error("Gemini API client error (status=%s).", exc.code)
+            raise GeminiUpstreamError(
+                f"Gemini API rejected the request (status {exc.code})."
+            ) from exc
+        except genai_errors.ServerError as exc:
+            logger.error("Gemini API server error (status=%s).", exc.code)
+            raise GeminiUpstreamError(
+                "Gemini API encountered a temporary server error."
+            ) from exc
+        except genai_errors.APIError as exc:
+            logger.error("Gemini API error (status=%s).", exc.code)
+            raise GeminiUpstreamError("Gemini API call failed.") from exc
+        except httpx.TimeoutException as exc:
+            logger.error("Gemini API request timed out.")
+            raise GeminiUpstreamError(
+                "Gemini API request timed out while analyzing continuity."
+            ) from exc
+
+        raw_text = getattr(interaction, "output_text", None)
+        if not raw_text:
+            raise GeminiUpstreamError("Gemini API returned an empty continuity response.")
+
+        try:
+            parsed = _GeminiContinuityPayload.model_validate_json(raw_text)
+        except ValidationError as exc:
+            logger.error("Gemini structured output failed schema validation: %s", exc.error_count())
+            raise GeminiUpstreamError(
+                "Gemini returned output that did not match the continuity schema."
+            ) from exc
+
+        interaction_id = getattr(interaction, "id", None)
+        updated_state = self._merge_continuity_state(
+            original=request.continuity_state,
+            gemini_output=parsed,
+            interaction_id=interaction_id,
+        )
+
+        # Honor explicit caller engine selection over model recommendation
+        selected_engine: RenderEngine = (
+            request.preferred_engine
+            if request.preferred_engine != "auto"
+            else parsed.recommended_engine
+        )
+
+        notes = list(parsed.consistency_notes)
+        if request.preferred_engine != "auto" and parsed.recommended_engine != request.preferred_engine:
+            notes.append(
+                f"Engine kept as caller-selected '{request.preferred_engine}' "
+                f"(Gemini suggested '{parsed.recommended_engine}')."
+            )
+
+        return ContinuityBrief(
+            enhanced_prompt=parsed.enhanced_prompt,
+            updated_continuity_state=updated_state,
+            consistency_notes=notes,
+            negative_prompt=parsed.negative_prompt,
+            recommended_engine=selected_engine,
+            updated_interaction_id=interaction_id or updated_state.previous_interaction_id,
+            analysis_mode="gemini_live",
+            model_used=self.settings.gemini_model,
+            used_fallback=False,
+            is_placeholder=False,
+        )
