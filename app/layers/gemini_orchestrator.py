@@ -341,6 +341,7 @@ class GeminiOrchestrator:
                 }
             )
 
+        timeout_s = float(self.settings.gemini_timeout_seconds)
         call_kwargs: dict[str, object] = {
             "model": self.settings.gemini_model,
             "system_instruction": _SYSTEM_INSTRUCTION,
@@ -350,7 +351,8 @@ class GeminiOrchestrator:
                 "mime_type": "application/json",
                 "schema": _GEMINI_RESPONSE_JSON_SCHEMA,
             },
-            "timeout": self.settings.gemini_timeout_seconds,
+            "timeout": timeout_s,
+            "automatic_continuation": False,
         }
         if request.continuity_state.previous_interaction_id:
             call_kwargs["previous_interaction_id"] = (
@@ -363,6 +365,14 @@ class GeminiOrchestrator:
             else None,
         )
 
+        logger.info(
+            "Calling Gemini model=%s has_image=%s image_b64_chars=%d timeout_s=%.0f",
+            self.settings.gemini_model,
+            resolved_image is not None,
+            len(resolved_image[0]) if resolved_image is not None else 0,
+            timeout_s,
+        )
+
         client = self._get_client()
         try:
             interaction = await client.aio.interactions.create(**call_kwargs)
@@ -373,9 +383,9 @@ class GeminiOrchestrator:
                 f"Gemini API rate limit exceeded: {msg}"
             ) from exc
         except interactions_errors.APITimeoutError as exc:
-            logger.error("Gemini Interactions API timed out.")
+            logger.error("Gemini Interactions API timed out after %.0fs.", timeout_s)
             raise GeminiUpstreamError(
-                "Gemini API request timed out while analyzing continuity."
+                f"Gemini API request timed out after {int(timeout_s)}s while analyzing continuity."
             ) from exc
         except interactions_errors.APIConnectionError as exc:
             _code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
@@ -400,9 +410,9 @@ class GeminiOrchestrator:
             code_label = f"HTTP {status_code}" if status_code is not None else "API error"
             raise GeminiUpstreamError(f"Gemini API failed ({code_label}): {msg}") from exc
         except (httpx.TimeoutException, TimeoutError) as exc:
-            logger.error("Gemini API request timed out.")
+            logger.error("Gemini API request timed out after %.0fs.", timeout_s)
             raise GeminiUpstreamError(
-                "Gemini API request timed out while analyzing continuity."
+                f"Gemini API request timed out after {int(timeout_s)}s while analyzing continuity."
             ) from exc
         except httpx.HTTPError as exc:
             _code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)

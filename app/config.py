@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     # Layer 3: Gemini API credentials (never logged or returned in responses)
     gemini_api_key: Optional[SecretStr] = Field(default=None)
     gemini_model: str = Field(default="gemini-helium")
-    gemini_timeout_seconds: float = Field(default=45.0, gt=0.0, le=300.0)
+    gemini_timeout_seconds: float = Field(default=90.0, gt=0.0, le=300.0)
     gemini_allow_fallback_without_key: Optional[bool] = Field(
         default=None,
         description="If None, defaults to True outside production and False in production.",

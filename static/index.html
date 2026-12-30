@@ -202,7 +202,7 @@
               <path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5" />
             </svg>
             <span class="text-xs font-medium text-violet-200">Tap to choose or capture frame</span>
-            <span class="text-[11px] text-zinc-500">JPEG, PNG, or WebP &middot; converted to base64 (max 10 MB)</span>
+            <span class="text-[11px] text-zinc-500">JPEG, PNG, or WebP &middot; auto-compressed (&le;1024px JPEG)</span>
           </label>
           <input id="frameFile" type="file" accept="image/jpeg,image/png,image/webp" class="hidden" />
         </div>
@@ -675,7 +675,70 @@
       el("tabUrl").addEventListener("click", () => setRefMode("url"));
       el("frameUrl").addEventListener("input", updateFramePreview);
 
-      el("frameFile").addEventListener("change", (ev) => {
+      const MAX_IMAGE_DIM = 1024;
+      const JPEG_QUALITY = 0.8;
+
+      function estimateDataUriBytes(dataUri) {
+        const commaIdx = dataUri.indexOf(",");
+        const b64 = commaIdx >= 0 ? dataUri.slice(commaIdx + 1) : dataUri;
+        return Math.floor((b64.length * 3) / 4);
+      }
+
+      function readFileAsDataUrl(file) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result));
+          reader.onerror = () => reject(new Error("Could not read selected image file."));
+          reader.readAsDataURL(file);
+        });
+      }
+
+      async function compressImageToJpeg(file) {
+        const dataUrl = await readFileAsDataUrl(file);
+        return new Promise((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            try {
+              const srcW = img.naturalWidth || img.width;
+              const srcH = img.naturalHeight || img.height;
+              if (!srcW || !srcH) {
+                resolve({ dataUrl, mime: file.type, width: srcW, height: srcH, compressed: false });
+                return;
+              }
+              const scale = Math.min(1, MAX_IMAGE_DIM / Math.max(srcW, srcH));
+              const dstW = Math.max(1, Math.round(srcW * scale));
+              const dstH = Math.max(1, Math.round(srcH * scale));
+              const canvas = document.createElement("canvas");
+              canvas.width = dstW;
+              canvas.height = dstH;
+              const ctx = canvas.getContext("2d");
+              if (!ctx) {
+                resolve({ dataUrl, mime: file.type, width: srcW, height: srcH, compressed: false });
+                return;
+              }
+              ctx.fillStyle = "#000000";
+              ctx.fillRect(0, 0, dstW, dstH);
+              ctx.drawImage(img, 0, 0, dstW, dstH);
+              const compressedUrl = canvas.toDataURL("image/jpeg", JPEG_QUALITY);
+              resolve({
+                dataUrl: compressedUrl,
+                mime: "image/jpeg",
+                width: dstW,
+                height: dstH,
+                compressed: true,
+              });
+            } catch (_err) {
+              resolve({ dataUrl, mime: file.type, width: 0, height: 0, compressed: false });
+            }
+          };
+          img.onerror = () => {
+            resolve({ dataUrl, mime: file.type, width: 0, height: 0, compressed: false });
+          };
+          img.src = dataUrl;
+        });
+      }
+
+      el("frameFile").addEventListener("change", async (ev) => {
         const file = ev.target.files && ev.target.files[0];
         if (!file) return;
         if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
@@ -688,17 +751,21 @@
           ev.target.value = "";
           return;
         }
-        const reader = new FileReader();
-        reader.onload = () => {
-          state.uploadedBase64 = reader.result;
-          state.uploadedMime = file.type;
-          state.uploadedName = `${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB)`;
+        try {
+          const origKb = Math.max(1, Math.round(file.size / 1024));
+          const result = await compressImageToJpeg(file);
+          const outKb = Math.max(1, Math.round(estimateDataUriBytes(result.dataUrl) / 1024));
+          state.uploadedBase64 = result.dataUrl;
+          state.uploadedMime = result.mime;
+          if (result.compressed && result.width && result.height) {
+            state.uploadedName = `${file.name} (${origKb} KB → ${outKb} KB · ${result.width}×${result.height})`;
+          } else {
+            state.uploadedName = `${file.name} (${origKb} KB)`;
+          }
           updateFramePreview();
-        };
-        reader.onerror = () => {
-          showBanner("error", "Upload Error", "Could not read selected image file.");
-        };
-        reader.readAsDataURL(file);
+        } catch (_err) {
+          showBanner("error", "Upload Error", "Could not process selected image file.");
+        }
       });
 
       el("clearFrameBtn").addEventListener("click", () => {
