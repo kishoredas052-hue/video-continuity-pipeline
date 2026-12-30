@@ -206,11 +206,10 @@ async def test_veo_connector_polls_and_returns_video_bytes():
     assert result.provider_job_id == "veo_int_1"
     assert result.video_bytes == _FAKE_MP4
     assert result.is_mock is False
-    assert progress_events == [
-        (20, "Sending request to Veo"),
-        (40, "Waiting for Veo operation"),
-        (45, "Waiting for Veo operation"),
-    ]
+    assert [p for p, _m in progress_events] == [20, 40, 45]
+    assert "Sending request to Veo" in (progress_events[0][1] or "")
+    assert "elapsed" in (progress_events[1][1] or "")
+    assert "elapsed" in (progress_events[2][1] or "")
     mock_create.assert_awaited_once()
     mock_get.assert_awaited_once_with("veo_int_1")
 
@@ -219,9 +218,56 @@ async def test_veo_connector_polls_and_returns_video_bytes():
     assert create_kwargs["input"][0]["type"] == "image"
     assert create_kwargs["response_format"] == {
         "type": "video",
+        "delivery": "uri",
         "duration": "5s",
         "aspect_ratio": "9:16",
     }
+
+
+@pytest.mark.anyio
+async def test_veo_connector_downloads_files_api_uri():
+    cfg = Settings(
+        environment="development",
+        veo_api_key="test-veo-key",
+        render_poll_interval_seconds=0.001,
+        render_timeout_seconds=10.0,
+    )
+    file_uri = "https://generativelanguage.googleapis.com/files/abc123xyz"
+    mock_create = AsyncMock(
+        return_value=SimpleNamespace(
+            id="veo_int_uri",
+            status="completed",
+            output_video=SimpleNamespace(uri=file_uri, data=None),
+        )
+    )
+    mock_files_get = lambda name: SimpleNamespace(
+        state=SimpleNamespace(name="ACTIVE")
+    )
+    mock_files_download = lambda file: _FAKE_MP4
+    fake_client = SimpleNamespace(
+        aio=SimpleNamespace(
+            interactions=SimpleNamespace(create=mock_create, get=AsyncMock()),
+            aclose=AsyncMock(),
+        ),
+        files=SimpleNamespace(get=mock_files_get, download=mock_files_download),
+    )
+
+    req = SceneGenerationRequest.model_validate(_make_request(preferred_engine="veo"))
+    route = validate_and_route(req, cfg)
+    brief = _make_brief(req, engine="veo")
+    connector = VeoConnector(cfg, client=fake_client)
+    result = await connector.render(
+        job_id="job_veo_uri",
+        request=req,
+        route=route,
+        brief=brief,
+        on_progress=AsyncMock(),
+    )
+
+    assert result.provider_job_id == "veo_int_uri"
+    assert result.video_bytes == _FAKE_MP4
+    assert result.video_url is None  # Downloaded locally for /media/{job_id}.mp4
+    assert result.is_mock is False
 
 
 @pytest.mark.anyio

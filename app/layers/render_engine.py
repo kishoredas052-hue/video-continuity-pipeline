@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import logging
 from pathlib import Path
+import re
 import time
 from typing import Optional
 import uuid
@@ -59,6 +60,21 @@ class RenderResult:
     is_mock: bool = False
 
 
+def _is_gemini_file_uri(uri: str) -> bool:
+    """Return True when uri points to a Google Gemini Files API asset."""
+    return "files/" in uri and (
+        "generativelanguage.googleapis.com" in uri or uri.startswith("files/")
+    )
+
+
+def _normalize_gemini_file_name(uri: str) -> str:
+    """Extract canonical `files/<id>` resource name from a File API URI."""
+    match = re.search(r"files/([a-zA-Z0-9_-]+)", uri)
+    if match:
+        return f"files/{match.group(1)}"
+    return uri.rstrip("/").split("/")[-1]
+
+
 async def _resolve_image_part(
     ref: Optional[ReferenceFrame],
     settings: Settings,
@@ -67,12 +83,14 @@ async def _resolve_image_part(
     if ref is None:
         return None
     if ref.base64_data is not None:
-        raw_bytes, mime_type = decode_base64_frame(
-            raw_input=ref.base64_data,
-            max_bytes=settings.max_reference_frame_bytes,
-            declared_mime=ref.mime_type,
+        raw_bytes, mime_type = await asyncio.to_thread(
+            decode_base64_frame,
+            ref.base64_data,
+            settings.max_reference_frame_bytes,
+            ref.mime_type,
         )
-        return base64.b64encode(raw_bytes).decode("ascii"), mime_type
+        b64_data = await asyncio.to_thread(lambda: base64.b64encode(raw_bytes).decode("ascii"))
+        return b64_data, mime_type
     if ref.url is not None:
         raw_bytes, mime_type = await fetch_reference_frame_bytes(
             url_str=str(ref.url),
@@ -81,7 +99,8 @@ async def _resolve_image_part(
             allow_http=settings.allow_http_reference_urls,
             declared_mime=ref.mime_type,
         )
-        return base64.b64encode(raw_bytes).decode("ascii"), mime_type
+        b64_data = await asyncio.to_thread(lambda: base64.b64encode(raw_bytes).decode("ascii"))
+        return b64_data, mime_type
     return None
 
 
@@ -194,7 +213,9 @@ class VeoConnector(BaseRenderConnector):
         if brief.negative_prompt:
             prompt_text = f"{prompt_text}\nAvoid: {brief.negative_prompt}"
 
+        # Offload base64 decode/encode so large frames don't block FastAPI's event loop
         image_part = await _resolve_image_part(request.reference_frame, self.settings)
+        image_bytes_len = len(base64.b64decode(image_part[0])) if image_part is not None else 0
         content_parts: list[dict[str, str]] = []
         if image_part is not None:
             b64_data, mime_type = image_part
@@ -203,6 +224,7 @@ class VeoConnector(BaseRenderConnector):
 
         response_format: dict[str, object] = {
             "type": "video",
+            "delivery": "uri",
             "duration": f"{request.continuity_state.duration_seconds}s",
         }
         if request.continuity_state.aspect_ratio in ("16:9", "9:16"):
@@ -216,19 +238,41 @@ class VeoConnector(BaseRenderConnector):
         )
 
         timeout_s = float(self.settings.render_timeout_seconds)
-        deadline = time.monotonic() + timeout_s
+        t_start = time.monotonic()
+        deadline = t_start + timeout_s
         client = self._get_client()
 
         logger.info(
-            "Veo render start job_id=%s sdk=client.aio.interactions.create model=%s api_version=v1 response_format=%s has_image=%s timeout_s=%.0f",
+            "Veo API call START job_id=%s sdk=client.aio.interactions.create model=%s api_version=v1 response_format=%s has_image=%s image_bytes=%d timeout_s=%.0f",
             job_id,
             self.settings.veo_model,
             response_format,
             image_part is not None,
+            image_bytes_len,
             timeout_s,
         )
-        await on_progress(20, None, "Sending request to Veo")
+        await on_progress(20, None, f"Sending request to Veo ({self.settings.veo_model})")
 
+        # Heartbeat task updates UI with live elapsed seconds while the initial
+        # Gemini Omni Flash video call runs (create() waits for server-side render).
+        heartbeat_stop = asyncio.Event()
+        heartbeat_interval = max(1.0, min(5.0, float(self.settings.render_poll_interval_seconds)))
+
+        async def _heartbeat() -> None:
+            while not heartbeat_stop.is_set():
+                try:
+                    await asyncio.wait_for(heartbeat_stop.wait(), timeout=heartbeat_interval)
+                    return
+                except TimeoutError:
+                    elapsed = int(time.monotonic() - t_start)
+                    pct = min(38, 20 + (elapsed // 10) * 2)
+                    await on_progress(
+                        pct,
+                        None,
+                        f"Waiting for Veo video generation ({elapsed}s elapsed)",
+                    )
+
+        heartbeat_task = asyncio.create_task(_heartbeat())
         try:
             interaction = await asyncio.wait_for(
                 client.aio.interactions.create(
@@ -242,19 +286,56 @@ class VeoConnector(BaseRenderConnector):
             )
         except (interactions_errors.APIError, genai_errors.APIError) as exc:
             status_code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
-            logger.error("Veo provider API error (status=%s): %s", status_code, msg)
+            logger.error(
+                "Veo API call FAILED job_id=%s elapsed_s=%.2f status=%s detail=%s",
+                job_id,
+                time.monotonic() - t_start,
+                status_code,
+                msg,
+            )
             label = f"HTTP {status_code}" if status_code is not None else "API error"
             raise RenderProviderError(f"Veo generation failed ({label}): {msg}") from exc
         except (httpx.TimeoutException, TimeoutError) as exc:
+            logger.error(
+                "Veo API call TIMEOUT job_id=%s elapsed_s=%.2f timeout_s=%.0f",
+                job_id,
+                time.monotonic() - t_start,
+                timeout_s,
+            )
             raise RenderProviderError(
                 f"Veo generation request timed out after {int(timeout_s)}s."
             ) from exc
         except httpx.HTTPError as exc:
             _code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
+            logger.error(
+                "Veo API call TRANSPORT_ERROR job_id=%s elapsed_s=%.2f detail=%s",
+                job_id,
+                time.monotonic() - t_start,
+                msg,
+            )
             raise RenderProviderError(f"Veo transport error: {msg}") from exc
+        finally:
+            heartbeat_stop.set()
+            heartbeat_task.cancel()
+            await asyncio.gather(heartbeat_task, return_exceptions=True)
 
         provider_id = getattr(interaction, "id", None) or f"veo-{job_id}"
-        await on_progress(40, provider_id, "Waiting for Veo operation")
+        inter_status = getattr(interaction, "status", "completed")
+        out_vid_preview = getattr(interaction, "output_video", None)
+        logger.info(
+            "Veo API call RETURNED job_id=%s interaction_id=%s status=%s elapsed_s=%.2f has_uri=%s has_inline_data=%s",
+            job_id,
+            provider_id,
+            inter_status,
+            time.monotonic() - t_start,
+            bool(getattr(out_vid_preview, "uri", None)) if out_vid_preview else False,
+            bool(getattr(out_vid_preview, "data", None)) if out_vid_preview else False,
+        )
+        await on_progress(
+            40,
+            provider_id,
+            f"Waiting for Veo operation ({int(time.monotonic() - t_start)}s elapsed)",
+        )
 
         # If provider returned async in-progress state, poll until completion/failure
         poll_attempt = 0
@@ -283,10 +364,11 @@ class VeoConnector(BaseRenderConnector):
                 _code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
                 raise RenderProviderError(f"Veo polling transport error: {msg}") from exc
             poll_attempt += 1
+            elapsed = int(time.monotonic() - t_start)
             await on_progress(
                 min(75, 40 + poll_attempt * 5),
                 provider_id,
-                "Waiting for Veo operation",
+                f"Waiting for Veo operation ({elapsed}s elapsed)",
             )
 
         if getattr(interaction, "status", "completed") in ("failed", "cancelled"):
@@ -300,6 +382,47 @@ class VeoConnector(BaseRenderConnector):
         video_uri = getattr(output_video, "uri", None) if output_video else None
         video_b64 = getattr(output_video, "data", None) if output_video else None
         video_bytes = base64.b64decode(video_b64) if video_b64 else None
+
+        # If delivery="uri" returned a Gemini Files API URI, wait until ACTIVE and download
+        # bytes so the mobile <video> element can play /media/{job_id}.mp4 without auth headers.
+        if video_uri and not video_bytes and _is_gemini_file_uri(video_uri):
+            file_name = _normalize_gemini_file_name(video_uri)
+            await on_progress(
+                75,
+                provider_id,
+                f"Finalizing Veo video file ({int(time.monotonic() - t_start)}s elapsed)",
+            )
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RenderProviderError(
+                        f"Timed out waiting for Veo file '{file_name}' to become ACTIVE."
+                    )
+                f_info = await asyncio.wait_for(
+                    asyncio.to_thread(client.files.get, name=file_name),
+                    timeout=max(5.0, min(30.0, remaining)),
+                )
+                state_obj = getattr(f_info, "state", None)
+                state_name = (
+                    getattr(state_obj, "name", str(state_obj)).upper()
+                    if state_obj is not None
+                    else "ACTIVE"
+                )
+                if state_name == "ACTIVE":
+                    break
+                if state_name == "FAILED":
+                    raise RenderProviderError(f"Veo file '{file_name}' entered FAILED state.")
+                await asyncio.sleep(min(self.settings.render_poll_interval_seconds, max(1.0, remaining)))
+
+            remaining = max(10.0, deadline - time.monotonic())
+            downloaded = await asyncio.wait_for(
+                asyncio.to_thread(client.files.download, file=video_uri),
+                timeout=remaining,
+            )
+            if not downloaded:
+                raise RenderProviderError("Veo file download returned empty bytes.")
+            video_bytes = bytes(downloaded)
+            video_uri = None  # Serve via local /media/{job_id}.mp4
 
         if not video_uri and not video_bytes:
             raise RenderProviderError("Veo completed without returning video data or URI.")

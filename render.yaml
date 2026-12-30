@@ -19,6 +19,8 @@ services:
         value: "90"
       - key: VEO_MODEL
         value: gemini-omni-1.2-flash
+      - key: RENDER_TIMEOUT_SECONDS
+        value: "240"
       - key: KLING_MODEL
         value: kling-v1-6
       - key: MEDIA_STORAGE_DIR
