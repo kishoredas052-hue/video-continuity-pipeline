@@ -28,6 +28,7 @@ from app.layers.gemini_orchestrator import (
 from app.layers.render_engine import (
     RenderConfigurationError,
     RenderManager,
+    RenderProviderError,
 )
 from app.layers.validator_router import (
     ContinuityValidationError,
@@ -40,6 +41,7 @@ from app.schemas.pipeline import (
     SceneGenerationResponse,
 )
 from app.services.job_store import InMemoryJobStore
+from app.utils.error_utils import scrub_secrets
 from app.utils.frame_utils import ReferenceFrameFetchError
 
 settings = get_settings()
@@ -212,6 +214,49 @@ async def handle_gemini_upstream_error(request: Request, exc: GeminiUpstreamErro
             "error": "gemini_upstream_error",
             "detail": str(exc),
             "request_id": getattr(request.state, "request_id", None),
+        },
+    )
+
+
+@app.exception_handler(RenderProviderError)
+async def handle_render_provider_error(request: Request, exc: RenderProviderError):
+    return JSONResponse(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        content={
+            "error": "render_provider_error",
+            "detail": str(exc),
+            "request_id": getattr(request.state, "request_id", None),
+        },
+    )
+
+
+@app.exception_handler(Exception)
+async def handle_unexpected_error(request: Request, exc: Exception):
+    request_id = getattr(request.state, "request_id", None)
+    secrets = (
+        settings.gemini_api_key.get_secret_value().strip()
+        if settings.gemini_api_key
+        else None,
+        settings.veo_api_key.get_secret_value().strip()
+        if settings.veo_api_key
+        else None,
+        settings.kling_api_key.get_secret_value().strip()
+        if settings.kling_api_key
+        else None,
+    )
+    safe_msg = scrub_secrets(str(exc), secrets) or exc.__class__.__name__
+    logger.exception(
+        "Unhandled exception request_id=%s type=%s detail=%s",
+        request_id,
+        exc.__class__.__name__,
+        safe_msg,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "error": "internal_server_error",
+            "detail": f"Unexpected server error ({exc.__class__.__name__}): {safe_msg[:240]}",
+            "request_id": request_id,
         },
     )
 

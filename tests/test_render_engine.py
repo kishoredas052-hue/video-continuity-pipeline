@@ -213,7 +213,11 @@ async def test_veo_connector_polls_and_returns_video_bytes():
     create_kwargs = mock_create.call_args.kwargs
     assert "Avoid: wardrobe change" in create_kwargs["input"][1]["text"]
     assert create_kwargs["input"][0]["type"] == "image"
-    assert create_kwargs["response_format"] == {"type": "video", "duration": "5s"}
+    assert create_kwargs["response_format"] == {
+        "type": "video",
+        "duration": "5s",
+        "aspect_ratio": "9:16",
+    }
 
 
 @pytest.mark.anyio

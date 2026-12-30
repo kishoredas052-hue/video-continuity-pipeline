@@ -285,3 +285,73 @@ async def test_fetch_reference_frame_blocks_dns_to_private_ip():
                 max_bytes=1024 * 1024,
                 timeout_seconds=5.0,
             )
+
+
+def test_interactions_api_errors_mapped_cleanly_without_raw_500():
+    import httpx
+    from google.genai import _interactions_errors as interactions_errors
+
+    secret = "AIzaSySecretKey1234567890abcdefghijklmnop"
+    cfg = Settings(environment="development", gemini_api_key=secret)
+    fake_client, mock_create = _make_fake_client(_sample_gemini_json())
+    orch = GeminiOrchestrator(cfg, client=fake_client)
+
+    req_400 = httpx.Request("POST", "https://generativelanguage.googleapis.com/v1/interactions")
+    resp_400 = httpx.Response(
+        400,
+        json={"error": {"message": f"Invalid schema for key {secret}"}},
+        request=req_400,
+    )
+    resp_429 = httpx.Response(
+        429,
+        json={"error": {"message": "Rate limit reached"}},
+        request=req_400,
+    )
+    resp_401 = httpx.Response(
+        401,
+        json={"error": {"message": "API key not valid"}},
+        request=req_400,
+    )
+
+    app.dependency_overrides[get_orchestrator] = lambda: orch
+    try:
+        client = TestClient(app, raise_server_exceptions=False)
+
+        # 400 BadRequestError -> clean 502 JSON with secret scrubbed
+        mock_create.side_effect = interactions_errors.BadRequestError(
+            "bad request", response=resp_400, body=resp_400.json()
+        )
+        r1 = client.post("/api/v1/scenes/generate", json=_sample_request_body())
+        assert r1.status_code == 502
+        body1 = r1.json()
+        assert body1["error"] == "gemini_upstream_error"
+        assert "HTTP 400" in body1["detail"]
+        assert secret not in body1["detail"]
+        assert "[REDACTED]" in body1["detail"]
+
+        # 429 RateLimitError -> 429 JSON
+        mock_create.side_effect = interactions_errors.RateLimitError(
+            "rate limit", response=resp_429, body=resp_429.json()
+        )
+        r2 = client.post("/api/v1/scenes/generate", json=_sample_request_body())
+        assert r2.status_code == 429
+        assert r2.json()["error"] == "gemini_rate_limited"
+
+        # 401 AuthenticationError -> 502 JSON with clear guidance
+        mock_create.side_effect = interactions_errors.AuthenticationError(
+            "unauthorized", response=resp_401, body=resp_401.json()
+        )
+        r3 = client.post("/api/v1/scenes/generate", json=_sample_request_body())
+        assert r3.status_code == 502
+        assert "HTTP 401" in r3.json()["detail"]
+
+        # Unexpected exception -> structured JSON 500 (never plain text)
+        mock_create.side_effect = RuntimeError(f"boom with {secret}")
+        r4 = client.post("/api/v1/scenes/generate", json=_sample_request_body())
+        assert r4.status_code == 500
+        body4 = r4.json()
+        assert body4["error"] == "internal_server_error"
+        assert "RuntimeError" in body4["detail"]
+        assert secret not in body4["detail"]
+    finally:
+        app.dependency_overrides.clear()

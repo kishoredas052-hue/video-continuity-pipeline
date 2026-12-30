@@ -13,6 +13,7 @@ import logging
 from typing import Optional
 
 from google import genai
+from google.genai import _interactions_errors as interactions_errors
 from google.genai import errors as genai_errors
 import httpx
 from pydantic import BaseModel, Field, ValidationError
@@ -27,6 +28,7 @@ from app.schemas.pipeline import (
     SceneGenerationRequest,
     SupportedImageMime,
 )
+from app.utils.error_utils import extract_sdk_error_details
 from app.utils.frame_utils import (
     decode_base64_frame,
     fetch_reference_frame_bytes,
@@ -68,6 +70,34 @@ class GeminiUpstreamError(GeminiOrchestratorError):
     """Raised when Gemini API returns an error, times out, or produces invalid output."""
 
 
+# Clean, flat JSON schema without $defs / minLength / maxLength / maxItems keywords
+# that can cause HTTP 400 INVALID_ARGUMENT on strict structured-output validators.
+_GEMINI_RESPONSE_JSON_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {
+        "enhanced_prompt": {"type": "string"},
+        "negative_prompt": {"type": "string"},
+        "consistency_notes": {"type": "array", "items": {"type": "string"}},
+        "recommended_engine": {"type": "string", "enum": ["veo", "kling"]},
+        "updated_subject_locks": {"type": "array", "items": {"type": "string"}},
+        "updated_props_locks": {"type": "array", "items": {"type": "string"}},
+        "updated_environment_lock": {"type": ["string", "null"]},
+        "updated_lighting_profile": {"type": ["string", "null"]},
+        "updated_color_palette": {"type": "array", "items": {"type": "string"}},
+        "updated_camera_state": {
+            "type": ["object", "null"],
+            "properties": {
+                "shot_type": {"type": ["string", "null"]},
+                "angle": {"type": ["string", "null"]},
+                "movement": {"type": ["string", "null"]},
+                "lens_mm": {"type": ["integer", "null"]},
+            },
+        },
+    },
+    "required": ["enhanced_prompt", "negative_prompt", "recommended_engine"],
+}
+
+
 class _CameraStateOutput(BaseModel):
     shot_type: Optional[str] = Field(default=None)
     angle: Optional[str] = Field(default=None)
@@ -76,7 +106,7 @@ class _CameraStateOutput(BaseModel):
 
 
 class _GeminiContinuityPayload(BaseModel):
-    """Strict structured JSON schema requested from Gemini.
+    """Validated continuity payload parsed from Gemini's JSON response.
 
     Server-owned fields (session_id, scene_index, aspect_ratio, duration_seconds,
     seed, previous_job_id) are intentionally excluded so the LLM cannot mutate them.
@@ -318,41 +348,66 @@ class GeminiOrchestrator:
             "response_format": {
                 "type": "text",
                 "mime_type": "application/json",
-                "schema": _GeminiContinuityPayload.model_json_schema(),
+                "schema": _GEMINI_RESPONSE_JSON_SCHEMA,
             },
-            "timeout": httpx.Timeout(self.settings.gemini_timeout_seconds),
+            "timeout": self.settings.gemini_timeout_seconds,
         }
         if request.continuity_state.previous_interaction_id:
             call_kwargs["previous_interaction_id"] = (
                 request.continuity_state.previous_interaction_id
             )
 
+        secret_values = (
+            self.settings.gemini_api_key.get_secret_value().strip()
+            if self.settings.is_gemini_configured and self.settings.gemini_api_key
+            else None,
+        )
+
         client = self._get_client()
         try:
             interaction = await client.aio.interactions.create(**call_kwargs)
-        except genai_errors.ClientError as exc:
-            if exc.code == 429:
-                logger.warning("Gemini API rate limit hit (status=429).")
+        except interactions_errors.RateLimitError as exc:
+            _code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
+            logger.warning("Gemini Interactions rate limit hit (429): %s", msg)
+            raise GeminiRateLimitError(
+                f"Gemini API rate limit exceeded: {msg}"
+            ) from exc
+        except interactions_errors.APITimeoutError as exc:
+            logger.error("Gemini Interactions API timed out.")
+            raise GeminiUpstreamError(
+                "Gemini API request timed out while analyzing continuity."
+            ) from exc
+        except interactions_errors.APIConnectionError as exc:
+            _code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
+            logger.error("Gemini Interactions connection error: %s", msg)
+            raise GeminiUpstreamError(
+                f"Could not connect to Gemini API: {msg}"
+            ) from exc
+        except (interactions_errors.APIError, genai_errors.APIError) as exc:
+            status_code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
+            if status_code == 429:
+                logger.warning("Gemini API rate limit hit (429): %s", msg)
                 raise GeminiRateLimitError(
-                    "Gemini API rate limit exceeded. Please retry shortly."
+                    f"Gemini API rate limit exceeded: {msg}"
                 ) from exc
-            logger.error("Gemini API client error (status=%s).", exc.code)
-            raise GeminiUpstreamError(
-                f"Gemini API rejected the request (status {exc.code})."
-            ) from exc
-        except genai_errors.ServerError as exc:
-            logger.error("Gemini API server error (status=%s).", exc.code)
-            raise GeminiUpstreamError(
-                "Gemini API encountered a temporary server error."
-            ) from exc
-        except genai_errors.APIError as exc:
-            logger.error("Gemini API error (status=%s).", exc.code)
-            raise GeminiUpstreamError("Gemini API call failed.") from exc
-        except httpx.TimeoutException as exc:
+            if status_code in (401, 403):
+                logger.error("Gemini API auth/permission error (status=%s): %s", status_code, msg)
+                raise GeminiUpstreamError(
+                    f"Gemini API authentication/permission error (HTTP {status_code}). "
+                    "Verify GEMINI_API_KEY and API access in Render."
+                ) from exc
+            logger.error("Gemini API error (status=%s): %s", status_code, msg)
+            code_label = f"HTTP {status_code}" if status_code is not None else "API error"
+            raise GeminiUpstreamError(f"Gemini API failed ({code_label}): {msg}") from exc
+        except (httpx.TimeoutException, TimeoutError) as exc:
             logger.error("Gemini API request timed out.")
             raise GeminiUpstreamError(
                 "Gemini API request timed out while analyzing continuity."
             ) from exc
+        except httpx.HTTPError as exc:
+            _code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
+            logger.error("Gemini HTTP transport error: %s", msg)
+            raise GeminiUpstreamError(f"Gemini API transport error: {msg}") from exc
 
         raw_text = getattr(interaction, "output_text", None)
         if not raw_text:

@@ -18,6 +18,7 @@ from typing import Optional
 import uuid
 
 from google import genai
+from google.genai import _interactions_errors as interactions_errors
 from google.genai import errors as genai_errors
 import httpx
 
@@ -31,6 +32,7 @@ from app.schemas.pipeline import (
     SceneGenerationRequest,
 )
 from app.services.job_store import InMemoryJobStore
+from app.utils.error_utils import extract_sdk_error_details, scrub_secrets
 from app.utils.frame_utils import decode_base64_frame, fetch_reference_frame_bytes
 from app.utils.video_frame_extractor import extract_last_frame
 
@@ -199,23 +201,39 @@ class VeoConnector(BaseRenderConnector):
             content_parts.append({"type": "image", "data": b64_data, "mime_type": mime_type})
         content_parts.append({"type": "text", "text": prompt_text})
 
+        response_format: dict[str, object] = {
+            "type": "video",
+            "duration": f"{request.continuity_state.duration_seconds}s",
+        }
+        if request.continuity_state.aspect_ratio in ("16:9", "9:16"):
+            response_format["aspect_ratio"] = request.continuity_state.aspect_ratio
+
+        secret_values = (
+            self.settings.effective_veo_api_key,
+            self.settings.gemini_api_key.get_secret_value().strip()
+            if self.settings.is_gemini_configured and self.settings.gemini_api_key
+            else None,
+        )
+
         client = self._get_client()
         await on_progress(20, None)
         try:
             interaction = await client.aio.interactions.create(
                 model=self.settings.veo_model,
                 input=content_parts,
-                response_format={
-                    "type": "video",
-                    "duration": f"{request.continuity_state.duration_seconds}s",
-                },
-                timeout=httpx.Timeout(self.settings.render_timeout_seconds),
+                response_format=response_format,
+                timeout=self.settings.render_timeout_seconds,
             )
-        except genai_errors.APIError as exc:
-            logger.error("Veo provider API error (status=%s).", exc.code)
-            raise RenderProviderError(f"Veo generation failed (status {exc.code}).") from exc
-        except httpx.TimeoutException as exc:
+        except (interactions_errors.APIError, genai_errors.APIError) as exc:
+            status_code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
+            logger.error("Veo provider API error (status=%s): %s", status_code, msg)
+            label = f"HTTP {status_code}" if status_code is not None else "API error"
+            raise RenderProviderError(f"Veo generation failed ({label}): {msg}") from exc
+        except (httpx.TimeoutException, TimeoutError) as exc:
             raise RenderProviderError("Veo generation request timed out.") from exc
+        except httpx.HTTPError as exc:
+            _code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
+            raise RenderProviderError(f"Veo transport error: {msg}") from exc
 
         provider_id = getattr(interaction, "id", None) or f"veo-{job_id}"
         await on_progress(50, provider_id)
@@ -226,11 +244,25 @@ class VeoConnector(BaseRenderConnector):
             if time.monotonic() >= deadline:
                 raise RenderProviderError("Veo render polling timed out.")
             await asyncio.sleep(self.settings.render_poll_interval_seconds)
-            interaction = await client.aio.interactions.get(provider_id)
+            try:
+                interaction = await client.aio.interactions.get(provider_id)
+            except (interactions_errors.APIError, genai_errors.APIError) as exc:
+                status_code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
+                label = f"HTTP {status_code}" if status_code is not None else "API error"
+                raise RenderProviderError(f"Veo polling failed ({label}): {msg}") from exc
+            except (httpx.TimeoutException, TimeoutError) as exc:
+                raise RenderProviderError("Veo polling request timed out.") from exc
+            except httpx.HTTPError as exc:
+                _code, msg = extract_sdk_error_details(exc, extra_secrets=secret_values)
+                raise RenderProviderError(f"Veo polling transport error: {msg}") from exc
             await on_progress(70, provider_id)
 
         if getattr(interaction, "status", "completed") in ("failed", "cancelled"):
-            raise RenderProviderError(f"Veo render ended with status '{interaction.status}'.")
+            err_detail = getattr(interaction, "error", None)
+            extra = f": {scrub_secrets(str(err_detail), secret_values)}" if err_detail else ""
+            raise RenderProviderError(
+                f"Veo render ended with status '{interaction.status}'{extra}."
+            )
 
         output_video = getattr(interaction, "output_video", None)
         video_uri = getattr(output_video, "uri", None) if output_video else None
